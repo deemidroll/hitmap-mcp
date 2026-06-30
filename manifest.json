@@ -1,0 +1,55 @@
+{
+  "manifest_version": "0.2",
+  "name": "hitmap",
+  "display_name": "Hitmap",
+  "version": "0.1.0",
+  "description": "Read your Hitmap trips, plans, flights, tracks and places — and plan via your AI.",
+  "long_description": "Exposes your signed-in Hitmap data to Claude and lets it help plan trips: read trips/plans/flights/tracks/places, and add/remove/change places to visit. Uses a narrowed, revocable MCP token (it cannot send Tesla commands, manage friends, read your live location, or touch OAuth connections).",
+  "author": { "name": "Hitmap", "url": "https://hitmap.io" },
+  "homepage": "https://hitmap.io",
+  "documentation": "https://hitmap.io/mcp",
+  "server": {
+    "type": "node",
+    "entry_point": "index.mjs",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/index.mjs"],
+      "env": {
+        "HITMAP_TOKEN": "${user_config.token}",
+        "HITMAP_API": "${user_config.api}"
+      }
+    }
+  },
+  "tools": [
+    { "name": "hitmap_overview", "description": "Identity + counts of your Hitmap data." },
+    { "name": "list_trips", "description": "Past/ongoing trips." },
+    { "name": "list_plans", "description": "Future trip plans." },
+    { "name": "list_flights", "description": "All flights." },
+    { "name": "list_places", "description": "Places to visit (wishlist)." },
+    { "name": "list_days", "description": "Days with a recorded track." },
+    { "name": "get_day_track", "description": "Processed track + name for one day." },
+    { "name": "add_place", "description": "Add a place to visit." },
+    { "name": "remove_place", "description": "Remove a place to visit." },
+    { "name": "update_place", "description": "Change a place to visit." }
+  ],
+  "user_config": {
+    "token": {
+      "type": "string",
+      "title": "Hitmap MCP token",
+      "description": "Generate yours at https://hitmap.io/mcp (sign in, then 'Generate MCP token'). It is scoped and lasts 90 days.",
+      "sensitive": true,
+      "required": true
+    },
+    "api": {
+      "type": "string",
+      "title": "API base URL",
+      "description": "Leave as default. Use https://api.hitmap.dmdrll.com only for the staging build.",
+      "default": "https://api.hitmap.io",
+      "required": false
+    }
+  },
+  "compatibility": {
+    "platforms": ["darwin", "win32", "linux"],
+    "runtimes": { "node": ">=18.0.0" }
+  }
+}

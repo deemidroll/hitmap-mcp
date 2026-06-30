@@ -1,0 +1,25 @@
+name: release
+# On a vX.Y.Z tag: build the .mcpb bundle and attach it to the GitHub Release,
+# giving a stable public URL: releases/latest/download/hitmap.mcpb
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - run: npx --yes @anthropic-ai/mcpb@latest validate manifest.json
+      - run: npx --yes @anthropic-ai/mcpb@latest pack . hitmap.mcpb
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: hitmap.mcpb
+          generate_release_notes: true

@@ -6,7 +6,7 @@
   "description": "Hitmap MCP server — read trips/plans/flights/tracks/places and plan via any LLM",
   "license": "MIT",
   "homepage": "https://hitmap.io",
-  "repository": { "type": "git", "url": "https://github.com/deemidroll/hitmap-mcp.git" },
+  "repository": { "type": "git", "url": "https://github.com/hitmap-io/hitmap-mcp.git" },
   "bin": { "hitmap-mcp": "index.mjs" },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",

@@ -19,8 +19,8 @@ your live location, or touch OAuth connections — so even a leaked config can't
 
 ### Claude Desktop (one-click)
 
-1. Download **[`hitmap.mcpb`](https://github.com/deemidroll/hitmap-mcp/releases/latest/download/hitmap.mcpb)**
-   (from the [latest release](https://github.com/deemidroll/hitmap-mcp/releases/latest)).
+1. Download **[`hitmap.mcpb`](https://github.com/hitmap-io/hitmap-mcp/releases/latest/download/hitmap.mcpb)**
+   (from the [latest release](https://github.com/hitmap-io/hitmap-mcp/releases/latest)).
 2. Double-click it — or **Claude Desktop → Settings → Extensions → Install from file**.
 3. Paste your token into the **Hitmap MCP token** field and enable it.
 
@@ -30,7 +30,7 @@ stored in your OS keychain (not a plaintext config file).
 ### Claude Code / other clients (manual stdio)
 
 ```sh
-git clone https://github.com/deemidroll/hitmap-mcp.git
+git clone https://github.com/hitmap-io/hitmap-mcp.git
 cd hitmap-mcp
 npm ci
 ```

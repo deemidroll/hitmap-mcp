@@ -61,7 +61,18 @@ Then register it (Claude Code: `claude mcp add`, or add to `.mcp.json` / your cl
 `list_days`, `get_day_track`.
 **Plan (write):** `add_place`, `remove_place`, `update_place` — read-modify-write of your synced
 state with a 409-stale retry. Places sync to the Hitmap backend; the iOS app picks them up on the
-next sync.
+next sync. `plan_route` builds an optimized driving route through your places (distance / drive
+time / ETA via OSRM).
+
+**Charging (public data, no token needed):**
+- `find_chargers(lat, lon, radiusKm?, dcOnly?, minPowerKw?, operator?, maxResults?)` — EV charging
+  stations near a point across **every** network (Tesla, Rivian, CCS/NACS…). Keyless via
+  OpenStreetMap/Overpass. Set **`OCM_API_KEY`** (free key from
+  [openchargemap.org](https://openchargemap.org/site/develop/api)) to use Open Charge Map instead
+  for richer operator/power/cost/status data.
+- `find_superchargers(lat, lon, radiusKm?, openOnly?, magicDockOnly?, maxResults?)` — Tesla
+  Superchargers worldwide via [supercharge.info](https://supercharge.info): stall count, power,
+  build status, and whether the site is open to non-Tesla EVs (Magic Dock / NACS).
 
 ## Build the bundle (maintainers)
 

@@ -2,9 +2,9 @@
   "manifest_version": "0.2",
   "name": "hitmap",
   "display_name": "Hitmap",
-  "version": "0.1.0",
-  "description": "Read your Hitmap trips, plans, flights, tracks and places — and plan via your AI.",
-  "long_description": "Exposes your signed-in Hitmap data to Claude and lets it help plan trips: read trips/plans/flights/tracks/places, and add/remove/change places to visit. Uses a narrowed, revocable MCP token (it cannot send Tesla commands, manage friends, read your live location, or touch OAuth connections).",
+  "version": "0.2.0",
+  "description": "Read your Hitmap trips, plans, flights, tracks and places, find EV chargers — and plan via your AI.",
+  "long_description": "Exposes your signed-in Hitmap data to Claude and lets it help plan trips: read trips/plans/flights/tracks/places, add/remove/change places to visit, and find EV charging stations & Tesla Superchargers near any point. Uses a narrowed, revocable MCP token (it cannot send Tesla commands, manage friends, read your live location, or touch OAuth connections). Charger search uses public data and needs no token.",
   "author": { "name": "Hitmap", "url": "https://hitmap.io" },
   "homepage": "https://hitmap.io",
   "documentation": "https://hitmap.io/mcp",
@@ -16,7 +16,8 @@
       "args": ["${__dirname}/index.mjs"],
       "env": {
         "HITMAP_TOKEN": "${user_config.token}",
-        "HITMAP_API": "${user_config.api}"
+        "HITMAP_API": "${user_config.api}",
+        "OCM_API_KEY": "${user_config.ocm_api_key}"
       }
     }
   },
@@ -28,6 +29,9 @@
     { "name": "list_places", "description": "Places to visit (wishlist)." },
     { "name": "list_days", "description": "Days with a recorded track." },
     { "name": "get_day_track", "description": "Processed track + name for one day." },
+    { "name": "plan_route", "description": "Optimized driving route through places + distance/ETA." },
+    { "name": "find_chargers", "description": "EV charging stations near a coordinate (all networks)." },
+    { "name": "find_superchargers", "description": "Tesla Superchargers near a coordinate (stalls, power, Magic Dock)." },
     { "name": "add_place", "description": "Add a place to visit." },
     { "name": "remove_place", "description": "Remove a place to visit." },
     { "name": "update_place", "description": "Change a place to visit." }
@@ -45,6 +49,13 @@
       "title": "API base URL",
       "description": "Leave as default. Use https://api.hitmap.dmdrll.com only for the staging build.",
       "default": "https://api.hitmap.io",
+      "required": false
+    },
+    "ocm_api_key": {
+      "type": "string",
+      "title": "Open Charge Map API key (optional)",
+      "description": "Optional. Without it, find_chargers uses keyless OpenStreetMap data. Add a free key from openchargemap.org for richer operator/power/cost/status.",
+      "sensitive": true,
       "required": false
     }
   },

@@ -145,6 +145,133 @@ server.tool("plan_route",
     });
   });
 
+// ── Charging (public data; no Hitmap token needed) ──────────────────────────
+// Keyless by default via OpenStreetMap/Overpass (global, every network). Set OCM_API_KEY to use
+// Open Charge Map instead — richer operator/power/cost/status data (free key at openchargemap.org).
+const OCM_KEY = process.env.OCM_API_KEY || "";
+const UA = "hitmap-mcp (+https://hitmap.io)";
+
+// DC-fast connector hints, matched against OSM socket:* keys and OCM/plain connector titles.
+const DC_HINTS = ["ccs", "combo", "chademo", "nacs", "tesla_supercharger", "supercharger", "type2_combo"];
+const isDcName = (s) => { const l = String(s || "").toLowerCase(); return DC_HINTS.some((h) => l.includes(h)); };
+
+async function findChargersOSM(lat, lon, radiusKm) {
+  const q = `[out:json][timeout:25];nwr["amenity"="charging_station"](around:${Math.round(radiusKm * 1000)},${lat},${lon});out center tags;`;
+  const r = await fetch("https://overpass-api.de/api/interpreter", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", "user-agent": UA },
+    body: "data=" + encodeURIComponent(q),
+  });
+  if (!r.ok) throw new Error(`Overpass HTTP ${r.status}`);
+  const els = (await r.json()).elements || [];
+  return els.map((el) => {
+    const t = el.tags || {};
+    const plat = el.lat ?? el.center?.lat, plon = el.lon ?? el.center?.lon;
+    const connectors = Object.entries(t)
+      .filter(([k, v]) => k.startsWith("socket:") && !k.includes(":output") && v !== "no")
+      .map(([k, v]) => ({ type: k.slice(7), count: /^\d+$/.test(v) ? +v : undefined,
+        powerKw: t[`${k}:output`] ? parseFloat(t[`${k}:output`]) : undefined }));
+    const maxPow = parseFloat(t["charging_station:output"] || t.maxpower || "") || undefined;
+    return {
+      name: t.name || t.operator || t.brand || "Charging station",
+      operator: t.operator || t.brand || t.network || null,
+      lat: plat, lon: plon,
+      distanceKm: +(haversineM({ lat, lon }, { lat: plat, lon: plon }) / 1000).toFixed(2),
+      capacity: t.capacity ? +t.capacity : undefined,
+      connectors: connectors.length ? connectors : undefined,
+      maxPowerKw: maxPow,
+      dcFast: connectors.some((c) => isDcName(c.type)) || (maxPow != null && maxPow >= 43),
+      access: t.access, fee: t.fee, source: "osm",
+    };
+  }).filter((c) => typeof c.lat === "number");
+}
+
+async function findChargersOCM(lat, lon, radiusKm, maxResults) {
+  const u = new URL("https://api.openchargemap.io/v3/poi/");
+  u.search = new URLSearchParams({ output: "json", latitude: lat, longitude: lon,
+    distance: radiusKm, distanceunit: "KM", maxresults: maxResults, compact: "true", verbose: "false",
+    key: OCM_KEY }).toString();
+  const r = await fetch(u, { headers: { "user-agent": UA } });
+  if (!r.ok) throw new Error(`OCM HTTP ${r.status}`);
+  const pois = await r.json();
+  return (Array.isArray(pois) ? pois : []).map((p) => {
+    const ai = p.AddressInfo || {};
+    const connectors = (p.Connections || []).map((c) => ({
+      type: c.ConnectionType?.Title, count: c.Quantity || undefined,
+      powerKw: c.PowerKW || undefined, level: c.Level?.Title }));
+    return {
+      name: ai.Title, operator: p.OperatorInfo?.Title || null,
+      lat: ai.Latitude, lon: ai.Longitude,
+      distanceKm: ai.Distance != null ? +ai.Distance.toFixed(2)
+        : +(haversineM({ lat, lon }, { lat: ai.Latitude, lon: ai.Longitude }) / 1000).toFixed(2),
+      connectors: connectors.length ? connectors : undefined,
+      maxPowerKw: connectors.reduce((m, c) => Math.max(m, c.powerKw || 0), 0) || undefined,
+      dcFast: connectors.some((c) => (c.level ? /dc/i.test(c.level) : isDcName(c.type))),
+      cost: p.UsageCost || undefined, status: p.StatusType?.Title, source: "ocm",
+    };
+  });
+}
+
+server.tool("find_chargers",
+  "Find EV charging stations near a coordinate (Tesla, Rivian, CCS/NACS — every network). Keyless via OpenStreetMap; set OCM_API_KEY for richer Open Charge Map data (operator/power/cost/status).",
+  { lat: z.number(), lon: z.number(),
+    radiusKm: z.number().optional().describe("search radius in km (default 10)"),
+    dcOnly: z.boolean().optional().describe("only DC-fast chargers"),
+    minPowerKw: z.number().optional().describe("drop stations below this kW where power is known"),
+    operator: z.string().optional().describe("case-insensitive substring on operator/network (e.g. 'tesla', 'rivian', 'electrify')"),
+    maxResults: z.number().optional().describe("default 15") },
+  async ({ lat, lon, radiusKm = 10, dcOnly, minPowerKw, operator, maxResults = 15 }) => {
+    let list;
+    try {
+      list = OCM_KEY
+        ? await findChargersOCM(lat, lon, radiusKm, Math.max(maxResults * 3, 30))
+        : await findChargersOSM(lat, lon, radiusKm);
+    } catch (e) { return ok({ error: String(e.message || e), source: OCM_KEY ? "ocm" : "osm" }); }
+    if (dcOnly) list = list.filter((c) => c.dcFast);
+    if (operator) { const q = operator.toLowerCase(); list = list.filter((c) => (c.operator || "").toLowerCase().includes(q)); }
+    if (minPowerKw != null) list = list.filter((c) => c.maxPowerKw == null || c.maxPowerKw >= minPowerKw);
+    list.sort((a, b) => a.distanceKm - b.distanceKm);
+    return ok({ count: Math.min(list.length, maxResults), source: OCM_KEY ? "ocm" : "osm",
+      chargers: list.slice(0, maxResults) });
+  });
+
+// Tesla Superchargers worldwide via supercharge.info — stall count, power, build status, and whether
+// the site is open to non-Tesla EVs (Magic Dock / NACS partners). Site list cached per process.
+let scSitesCache = null;
+async function scSites() {
+  if (scSitesCache) return scSitesCache;
+  const r = await fetch("https://supercharge.info/service/supercharge/allSites", { headers: { "user-agent": UA } });
+  if (!r.ok) throw new Error(`supercharge.info HTTP ${r.status}`);
+  scSitesCache = await r.json();
+  return scSitesCache;
+}
+
+server.tool("find_superchargers",
+  "Find Tesla Superchargers near a coordinate (worldwide, via supercharge.info): stall count, power, status, and Magic Dock / non-Tesla access.",
+  { lat: z.number(), lon: z.number(),
+    radiusKm: z.number().optional().describe("default 50"),
+    openOnly: z.boolean().optional().describe("only status OPEN (default true)"),
+    magicDockOnly: z.boolean().optional().describe("only sites open to non-Tesla EVs"),
+    maxResults: z.number().optional().describe("default 15") },
+  async ({ lat, lon, radiusKm = 50, openOnly = true, magicDockOnly, maxResults = 15 }) => {
+    let sites;
+    try { sites = await scSites(); } catch (e) { return ok({ error: String(e.message || e), source: "supercharge.info" }); }
+    const out = sites
+      .filter((s) => s.gps && (!openOnly || s.status === "OPEN") && (!magicDockOnly || s.otherEVs === true))
+      .map((s) => ({
+        name: s.name, status: s.status,
+        lat: s.gps.latitude, lon: s.gps.longitude,
+        distanceKm: +(haversineM({ lat, lon }, { lat: s.gps.latitude, lon: s.gps.longitude }) / 1000).toFixed(2),
+        stalls: s.stallCount, powerKw: s.powerKilowatt || undefined,
+        openToOtherEVs: s.otherEVs === true,
+        address: [s.address?.street, s.address?.city, s.address?.state].filter(Boolean).join(", ") || undefined,
+      }))
+      .filter((s) => s.distanceKm <= radiusKm)
+      .sort((a, b) => a.distanceKm - b.distanceKm);
+    return ok({ count: Math.min(out.length, maxResults), source: "supercharge.info",
+      superchargers: out.slice(0, maxResults) });
+  });
+
 // ── Planning (writes via the synced state) ───────────────────────────────────
 server.tool("add_place", "Add a place to visit. lat/lon required; optionally pin it to a day (yyyy-MM-dd) or trip.",
   { name: z.string(), lat: z.number(), lon: z.number(),

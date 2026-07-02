@@ -1,9 +1,9 @@
 {
   "name": "hitmap-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Hitmap MCP server — read trips/plans/flights/tracks/places and plan via any LLM",
+  "description": "Hitmap MCP server — read trips/plans/flights/tracks/places, find EV chargers, and plan via any LLM",
   "license": "MIT",
   "homepage": "https://hitmap.io",
   "repository": { "type": "git", "url": "https://github.com/hitmap-io/hitmap-mcp.git" },

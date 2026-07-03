@@ -8,10 +8,17 @@
 //                 so a leaked MCP client config can't take over the account. A full session token
 //                 also works but is discouraged (full authority, ~1y, non-revocable).
 //   HITMAP_API    base API url (default https://api.hitmap.io; staging: https://api.hitmap.dmdrll.com)
+//   TESLAMATE_DB_URL  (optional) Postgres URL of a self-hosted TeslaMate, reachable from this host
+//                 (e.g. over Tailscale): postgres://user:pass@host:5432/teslamate . Powers get_car_state
+//                 (live SOC / rated range / car location). Standard PG* env vars work too if unset.
+//   OCM_API_KEY   (optional) Open Charge Map key — richer charger data than the keyless OSM fallback.
+//   NREL_API_KEY  (optional) NREL AFDC key for US charger coverage (Electrify America / EVgo / ChargePoint /
+//                 Tesla). Defaults to DEMO_KEY (rate-limited); free key at https://developer.nrel.gov/signup/
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
+import pg from "pg";
 
 const API = (process.env.HITMAP_API || "https://api.hitmap.io").replace(/\/$/, "");
 const TOKEN = process.env.HITMAP_TOKEN || "";
@@ -143,6 +150,111 @@ server.tool("plan_route",
       eta,
       note: distanceM == null ? "OSRM routing unavailable; order is nearest-neighbour, distances/ETA omitted" : undefined,
     });
+  });
+
+// ── Car state (self-hosted TeslaMate Postgres; mirrors how the TeslaMate MCP reads it) ───────
+// The `mcp`-scoped Hitmap token deliberately can't reach the app's Tesla endpoints, so we read the
+// car directly from TeslaMate — the same source the app's positions feed comes from. Latest SOC,
+// rated/estimated/ideal range and last GPS come from the newest `positions` row; if a charge session
+// is newer (car parked & charging updates `charges`, not `positions`) we prefer that reading.
+const TESLAMATE_DB_URL = process.env.TESLAMATE_DB_URL || "";
+const teslamateConfigured = !!(TESLAMATE_DB_URL || process.env.PGHOST || process.env.PGDATABASE);
+
+async function teslamateQuery(text, params = []) {
+  const client = new pg.Client(TESLAMATE_DB_URL ? { connectionString: TESLAMATE_DB_URL } : {});
+  try { await client.connect(); return (await client.query(text, params)).rows; }
+  finally { try { await client.end(); } catch { /* ignore */ } }
+}
+
+async function getCarState() {
+  // Newest position per car (positions carries SOC + range + GPS while the car is awake/driving).
+  const positions = await teslamateQuery(`
+    SELECT c.id AS car_id, c.name, c.model,
+           p.date, p.latitude, p.longitude, p.odometer, p.speed,
+           p.battery_level, p.usable_battery_level,
+           p.rated_battery_range_km, p.est_battery_range_km, p.ideal_battery_range_km
+      FROM cars c
+      LEFT JOIN LATERAL (SELECT * FROM positions WHERE car_id = c.id ORDER BY date DESC LIMIT 1) p ON TRUE
+     ORDER BY p.date DESC NULLS LAST`);
+  // Any in-progress charge session (end_date NULL) with its latest reading — newer & authoritative for SOC.
+  let charging = [];
+  try {
+    charging = await teslamateQuery(`
+      SELECT cp.car_id, cp.start_date, cp.charge_energy_added,
+             ch.date, ch.battery_level, ch.usable_battery_level,
+             ch.rated_battery_range_km, ch.est_battery_range_km, ch.ideal_battery_range_km, ch.charger_power
+        FROM charging_processes cp
+        LEFT JOIN LATERAL (SELECT * FROM charges WHERE charging_process_id = cp.id ORDER BY date DESC LIMIT 1) ch ON TRUE
+       WHERE cp.end_date IS NULL`);
+  } catch { /* older TeslaMate schemas — positions alone are fine */ }
+
+  return positions.map((p) => {
+    const c = charging.find((x) => x.car_id === p.car_id);
+    // Prefer the charge reading when it is newer than the last position.
+    const useCharge = c && p.date && c.date && new Date(c.date) > new Date(p.date);
+    const src = useCharge ? c : p;
+    const soc = src.usable_battery_level ?? src.battery_level ?? null;
+    const ratedKm = src.rated_battery_range_km != null ? +(+src.rated_battery_range_km).toFixed(1) : null;
+    const estKm = src.est_battery_range_km != null ? +(+src.est_battery_range_km).toFixed(1) : null;
+    const idealKm = src.ideal_battery_range_km != null ? +(+src.ideal_battery_range_km).toFixed(1) : null;
+    // Range at 100% pack ≈ rated range / current SOC (used to size charge targets in trip planning).
+    const fullPackRangeKm = ratedKm != null && soc ? +(ratedKm / (soc / 100)).toFixed(1) : null;
+    return {
+      car: p.name, model: p.model,
+      batteryPercent: soc,
+      ratedRangeKm: ratedKm, estRangeKm: estKm, idealRangeKm: idealKm, fullPackRangeKm,
+      charging: !!useCharge || !!c,
+      chargerPowerKw: c?.charger_power ?? undefined,
+      lat: p.latitude != null ? +p.latitude : null,
+      lon: p.longitude != null ? +p.longitude : null,
+      odometerKm: p.odometer != null ? +(+p.odometer).toFixed(1) : null,
+      speedKmh: p.speed ?? undefined,
+      asOf: (useCharge ? c.date : p.date) || null,
+    };
+  });
+}
+
+server.tool("get_car_state",
+  "The car's live state from TeslaMate: battery %, rated/estimated range (km), whether it's charging, and its current GPS location + odometer. Use this as the starting point/charge for route + charging-stop planning. Needs TESLAMATE_DB_URL configured.",
+  {}, async () => {
+    if (!teslamateConfigured)
+      return ok({ error: "TeslaMate not configured",
+        note: "Set TESLAMATE_DB_URL (or PG* env) to a reachable TeslaMate Postgres. Without it, live car state is unavailable here — the app itself can read it via the Tesla Fleet API (/v1/tesla/route drive_state)." });
+    try {
+      const cars = await getCarState();
+      return ok(cars.length === 1 ? cars[0] : { cars });
+    } catch (e) {
+      return ok({ error: String(e.message || e), source: "teslamate",
+        note: "Could not reach TeslaMate Postgres. Check TESLAMATE_DB_URL / network (Tailscale)." });
+    }
+  });
+
+// ── User location (own live point, via the Hitmap backend) ───────────────────
+// The app pushes the signed-in user's live location to PUT /v1/live; GET /v1/live returns the
+// caller's OWN latest point (needs backend deploy of that endpoint). Falls back to the car's GPS.
+async function getUserLocation() {
+  try {
+    const r = await api("/v1/live");
+    if (r && r.live && typeof r.live.lat === "number") {
+      return { lat: r.live.lat, lon: r.live.lon, at: r.live.at, source: "live" };
+    }
+  } catch { /* endpoint may be unavailable on this API build — fall through to the car */ }
+  if (teslamateConfigured) {
+    try {
+      const cars = await getCarState();
+      const c = cars.find((x) => x.lat != null);
+      if (c) return { lat: c.lat, lon: c.lon, at: c.asOf, source: "car", note: "no live phone point; using car GPS" };
+    } catch { /* ignore */ }
+  }
+  return null;
+}
+
+server.tool("get_user_location",
+  "The user's latest known location — their live phone point (Hitmap /v1/live), or the car's GPS as a fallback. Use it as the 'from' when planning a route or charging stops if none is given.",
+  {}, async () => {
+    const loc = await getUserLocation();
+    return ok(loc ?? { error: "no known location",
+      note: "No live point (turn on Share live location, or deploy the /v1/live GET endpoint) and no TeslaMate car GPS available." });
   });
 
 // ── Charging (public data; no Hitmap token needed) ──────────────────────────

@@ -324,26 +324,78 @@ async function findChargersOCM(lat, lon, radiusKm, maxResults) {
   });
 }
 
+// NREL Alternative Fuel Stations (US only, excellent network coverage: Tesla, Electrify America, EVgo,
+// ChargePoint, Rivian…). DEMO_KEY works but is rate-limited — set NREL_API_KEY for real use.
+const NREL_KEY = process.env.NREL_API_KEY || "DEMO_KEY";
+async function findChargersNREL(lat, lon, radiusKm, maxResults) {
+  const u = new URL("https://developer.nrel.gov/api/alt-fuel-stations/v1/nearest.json");
+  u.search = new URLSearchParams({ api_key: NREL_KEY, fuel_type: "ELEC",
+    latitude: lat, longitude: lon, radius: (radiusKm * 0.621371).toFixed(1), // API wants miles
+    limit: String(maxResults), status: "E" }).toString();
+  const r = await fetch(u, { headers: { "user-agent": UA } });
+  if (!r.ok) throw new Error(`NREL HTTP ${r.status}`);
+  const stations = (await r.json())?.fuel_stations || [];
+  return stations.map((s) => {
+    const connectors = (s.ev_connector_types || []).map((t) => ({ type: t }));
+    const dc = (s.ev_dc_fast_num || 0) > 0;
+    return {
+      name: s.station_name, operator: s.ev_network || null,
+      lat: s.latitude, lon: s.longitude,
+      distanceKm: s.distance != null ? +(s.distance * 1.60934).toFixed(2)
+        : +(haversineM({ lat, lon }, { lat: s.latitude, lon: s.longitude }) / 1000).toFixed(2),
+      connectors: connectors.length ? connectors : undefined,
+      maxPowerKw: dc ? (s.ev_connector_types?.includes("TESLA") ? 250 : undefined) : undefined,
+      dcFast: dc, level2Ports: s.ev_level2_evse_num || undefined, dcFastPorts: s.ev_dc_fast_num || undefined,
+      access: s.access_code, cost: s.ev_pricing || undefined, source: "nrel",
+    };
+  });
+}
+
+// Merge charger lists from several sources, deduping stations within ~60 m of each other
+// (keeping the one with the most detail), then sort by distance.
+function mergeChargers(lists) {
+  const out = [];
+  for (const c of lists.flat()) {
+    if (typeof c.lat !== "number" || typeof c.lon !== "number") continue;
+    const near = out.find((e) => haversineM(e, c) < 60);
+    if (!near) { out.push(c); continue; }
+    // Prefer the record that knows power/connectors/operator.
+    const score = (x) => (x.maxPowerKw ? 2 : 0) + (x.connectors ? 1 : 0) + (x.operator ? 1 : 0);
+    if (score(c) > score(near)) Object.assign(near, c);
+  }
+  return out.sort((a, b) => a.distanceKm - b.distanceKm);
+}
+
 server.tool("find_chargers",
-  "Find EV charging stations near a coordinate (Tesla, Rivian, CCS/NACS — every network). Keyless via OpenStreetMap; set OCM_API_KEY for richer Open Charge Map data (operator/power/cost/status).",
+  "Find EV charging stations near a coordinate across MANY networks (Tesla, Electrify America, EVgo, ChargePoint, Rivian, CCS/NACS…). Merges keyless OpenStreetMap (or Open Charge Map if OCM_API_KEY set) with NREL AFDC for US coverage. Returns network/operator, connector types, power (kW) and coords.",
   { lat: z.number(), lon: z.number(),
     radiusKm: z.number().optional().describe("search radius in km (default 10)"),
     dcOnly: z.boolean().optional().describe("only DC-fast chargers"),
     minPowerKw: z.number().optional().describe("drop stations below this kW where power is known"),
     operator: z.string().optional().describe("case-insensitive substring on operator/network (e.g. 'tesla', 'rivian', 'electrify')"),
+    includeNrel: z.boolean().optional().describe("also query NREL AFDC (US only); default true in the US"),
     maxResults: z.number().optional().describe("default 15") },
-  async ({ lat, lon, radiusKm = 10, dcOnly, minPowerKw, operator, maxResults = 15 }) => {
-    let list;
-    try {
-      list = OCM_KEY
-        ? await findChargersOCM(lat, lon, radiusKm, Math.max(maxResults * 3, 30))
-        : await findChargersOSM(lat, lon, radiusKm);
-    } catch (e) { return ok({ error: String(e.message || e), source: OCM_KEY ? "ocm" : "osm" }); }
+  async ({ lat, lon, radiusKm = 10, dcOnly, minPowerKw, operator, includeNrel, maxResults = 15 }) => {
+    const want = Math.max(maxResults * 3, 30);
+    const sources = [];
+    const primary = (OCM_KEY
+      ? findChargersOCM(lat, lon, radiusKm, want)
+      : findChargersOSM(lat, lon, radiusKm)).catch((e) => ({ __err: `${OCM_KEY ? "ocm" : "osm"}: ${e.message || e}` }));
+    sources.push(primary);
+    // NREL is US-only — include it there by default (bounding box covers CONUS/AK/HI).
+    const inUS = lat > 17 && lat < 72 && lon > -180 && lon < -64;
+    if (includeNrel ?? inUS) sources.push(findChargersNREL(lat, lon, radiusKm, want).catch((e) => ({ __err: `nrel: ${e.message || e}` })));
+    const settled = await Promise.all(sources);
+    const errors = settled.filter((s) => s && s.__err).map((s) => s.__err);
+    let list = mergeChargers(settled.filter((s) => Array.isArray(s)));
+    if (!list.length && errors.length) return ok({ error: errors.join("; ") });
     if (dcOnly) list = list.filter((c) => c.dcFast);
     if (operator) { const q = operator.toLowerCase(); list = list.filter((c) => (c.operator || "").toLowerCase().includes(q)); }
     if (minPowerKw != null) list = list.filter((c) => c.maxPowerKw == null || c.maxPowerKw >= minPowerKw);
-    list.sort((a, b) => a.distanceKm - b.distanceKm);
-    return ok({ count: Math.min(list.length, maxResults), source: OCM_KEY ? "ocm" : "osm",
+    list = list.filter((c) => c.distanceKm <= radiusKm);
+    return ok({ count: Math.min(list.length, maxResults),
+      sources: [OCM_KEY ? "ocm" : "osm", ...((includeNrel ?? inUS) ? ["nrel"] : [])],
+      warnings: errors.length ? errors : undefined,
       chargers: list.slice(0, maxResults) });
   });
 
@@ -382,6 +434,131 @@ server.tool("find_superchargers",
       .sort((a, b) => a.distanceKm - b.distanceKm);
     return ok({ count: Math.min(out.length, maxResults), source: "supercharge.info",
       superchargers: out.slice(0, maxResults) });
+  });
+
+// ── Route charging planner (the trip-planning brain) ─────────────────────────
+// Merge every network's DC-fast chargers near a point (primary source + NREL + Superchargers).
+async function dcChargersNear(lat, lon, radiusKm, minPowerKw) {
+  const want = 40;
+  const inUS = lat > 17 && lat < 72 && lon > -180 && lon < -64;
+  const jobs = [
+    (OCM_KEY ? findChargersOCM(lat, lon, radiusKm, want) : findChargersOSM(lat, lon, radiusKm)).catch(() => []),
+    scSites().then((sites) => sites.filter((s) => s.gps && s.status === "OPEN").map((s) => ({
+      name: s.name, operator: "Tesla Supercharger", lat: s.gps.latitude, lon: s.gps.longitude,
+      distanceKm: +(haversineM({ lat, lon }, { lat: s.gps.latitude, lon: s.gps.longitude }) / 1000).toFixed(2),
+      maxPowerKw: s.powerKilowatt || undefined, stalls: s.stallCount,
+      openToOtherEVs: s.otherEVs === true, dcFast: true, source: "supercharge.info",
+    }))).catch(() => []),
+  ];
+  if (inUS) jobs.push(findChargersNREL(lat, lon, radiusKm, want).catch(() => []));
+  let list = mergeChargers(await Promise.all(jobs)).filter((c) => c.dcFast);
+  if (minPowerKw != null) list = list.filter((c) => c.maxPowerKw == null || c.maxPowerKw >= minPowerKw);
+  return list;
+}
+
+server.tool("plan_charging_stops",
+  "Plan DC-fast charging stops along a drive. Given a destination and (optionally) the current charge, rated range and start — defaulting to the car's live TeslaMate state — it routes with OSRM, walks the polyline, and inserts multi-network fast-charger stops (Tesla/EA/EVgo/ChargePoint…) wherever range would drop below the reserve. Returns the ordered stops with network, power and the projected arrival SOC at each.",
+  { toLat: z.number().describe("destination latitude"),
+    toLon: z.number().describe("destination longitude"),
+    fromLat: z.number().optional().describe("start latitude; default = car's current GPS"),
+    fromLon: z.number().optional().describe("start longitude"),
+    socPercent: z.number().optional().describe("current battery %; default = car's live SOC"),
+    ratedRangeKm: z.number().optional().describe("range at current SOC; default = car's rated range"),
+    reservePercent: z.number().optional().describe("arrive at each charger with ≥ this % (default 10)"),
+    chargeToPercent: z.number().optional().describe("assume you charge back up to this % at each stop (default 80)"),
+    minPowerKw: z.number().optional().describe("only consider chargers at/above this kW (default 50)"),
+    detourKm: z.number().optional().describe("max charger distance from the route point (default 8)") },
+  async (args) => {
+    let { toLat, toLon, fromLat, fromLon, socPercent, ratedRangeKm,
+          reservePercent = 10, chargeToPercent = 80, minPowerKw = 50, detourKm = 8 } = args;
+    // Default start + charge from the live car state.
+    let carNote;
+    if (fromLat == null || fromLon == null || socPercent == null || ratedRangeKm == null) {
+      if (teslamateConfigured) {
+        try {
+          const car = (await getCarState()).find((c) => c.lat != null) || {};
+          fromLat ??= car.lat; fromLon ??= car.lon;
+          socPercent ??= car.batteryPercent; ratedRangeKm ??= car.ratedRangeKm;
+          carNote = `defaults from car: ${car.batteryPercent}% / ${car.ratedRangeKm} km rated`;
+        } catch { /* keep whatever was passed */ }
+      }
+    }
+    if (fromLat == null || fromLon == null) return ok({ error: "no start — pass fromLat/fromLon or configure TeslaMate" });
+    if (socPercent == null || ratedRangeKm == null)
+      return ok({ error: "no charge info — pass socPercent + ratedRangeKm or configure TeslaMate" });
+
+    // Range now, and range at 100% pack (to size how far a charge-to-% top-up gets you).
+    const fullPackRangeKm = ratedRangeKm / (socPercent / 100);
+    const reserveKm = fullPackRangeKm * (reservePercent / 100);
+    // Usable km from a given SOC, keeping the reserve in the pack.
+    const usableFromPct = (pct) => fullPackRangeKm * (pct / 100) - reserveKm;
+
+    // OSRM route geometry (the polyline we walk).
+    let route;
+    try {
+      const r = await fetch(`https://router.project-osrm.org/route/v1/driving/${fromLon},${fromLat};${toLon},${toLat}?overview=full&geometries=geojson`);
+      route = (await r.json())?.routes?.[0];
+    } catch { /* handled below */ }
+    if (!route?.geometry?.coordinates?.length) return ok({ error: "OSRM routing unavailable — cannot plan stops" });
+    const coords = route.geometry.coordinates.map(([lo, la]) => ({ lat: la, lon: lo }));
+    const totalKm = route.distance / 1000;
+
+    // Cumulative distance along the polyline (km at each vertex).
+    const cum = [0];
+    for (let i = 1; i < coords.length; i++) cum[i] = cum[i - 1] + haversineM(coords[i - 1], coords[i]) / 1000;
+
+    const stops = [];
+    let usableKm = usableFromPct(socPercent);
+    let travelled = 0;              // km from origin already covered
+    let socAtStop = socPercent;
+    const cap = 8;                  // safety cap on number of stops
+    while (totalKm - travelled > usableKm && stops.length < cap) {
+      // Farthest reachable point on the route with the current usable range.
+      const target = travelled + usableKm;
+      let idx = cum.findIndex((d) => d >= target);
+      if (idx < 0) idx = coords.length - 1;
+      // Search a little before the max-reach point so we don't cut it too fine.
+      let placed = null;
+      for (const back of [0, 15, 30, 50]) {
+        const probeKm = Math.max(travelled + 5, target - back);
+        let pj = cum.findIndex((d) => d >= probeKm); if (pj < 0) pj = coords.length - 1;
+        const near = await dcChargersNear(coords[pj].lat, coords[pj].lon, detourKm, minPowerKw);
+        if (near.length) {
+          const pick = near.sort((a, b) => (b.maxPowerKw || 0) - (a.maxPowerKw || 0) || a.distanceKm - b.distanceKm)[0];
+          const atKm = cum[pj];
+          placed = {
+            stop: stops.length + 1, name: pick.name, network: pick.operator || "unknown",
+            lat: pick.lat, lon: pick.lon, powerKw: pick.maxPowerKw ?? null, source: pick.source,
+            alongRouteKm: +atKm.toFixed(1),
+            arriveSocPercent: Math.max(0, Math.round(socAtStop - (atKm - travelled) / fullPackRangeKm * 100)),
+            connectors: pick.connectors?.map((c) => c.type).filter(Boolean),
+          };
+          travelled = atKm;
+          break;
+        }
+      }
+      if (!placed) return ok({
+        totalKm: +totalKm.toFixed(1), note: carNote,
+        error: `no fast charger (≥${minPowerKw} kW) found within ${detourKm} km of the route near ${Math.round(target)} km — widen detourKm or lower minPowerKw`,
+        stopsSoFar: stops });
+      stops.push(placed);
+      socAtStop = chargeToPercent;                     // assume topped up here
+      usableKm = usableFromPct(chargeToPercent);
+    }
+
+    const arriveSoc = Math.max(0, Math.round(socAtStop - (totalKm - travelled) / fullPackRangeKm * 100));
+    return ok({
+      from: { lat: fromLat, lon: fromLon }, to: { lat: toLat, lon: toLon },
+      note: carNote,
+      totalKm: +totalKm.toFixed(1),
+      driveMinutes: Math.round(route.duration / 60),
+      startSocPercent: socPercent, ratedRangeKm, fullPackRangeKm: +fullPackRangeKm.toFixed(0),
+      reservePercent, chargeToPercent, minPowerKw,
+      chargingStops: stops,
+      stopsNeeded: stops.length,
+      projectedArrivalSocPercent: stops.length ? arriveSoc : Math.round(socPercent - totalKm / fullPackRangeKm * 100),
+      feasibleWithoutCharging: totalKm <= (fullPackRangeKm * (socPercent / 100) - reserveKm),
+    });
   });
 
 // ── Planning (writes via the synced state) ───────────────────────────────────

@@ -46,7 +46,10 @@ Then register it (Claude Code: `claude mcp add`, or add to `.mcp.json` / your cl
       "args": ["/ABSOLUTE/PATH/hitmap-mcp/index.mjs"],
       "env": {
         "HITMAP_TOKEN": "<token from hitmap.io/mcp>",
-        "HITMAP_API": "https://api.hitmap.io"
+        "HITMAP_API": "https://api.hitmap.io",
+        "TESLAMATE_DB_URL": "postgres://user:pass@host:5432/teslamate",
+        "NREL_API_KEY": "<optional NREL AFDC key>",
+        "OCM_API_KEY": "<optional Open Charge Map key>"
       }
     }
   }
@@ -54,6 +57,11 @@ Then register it (Claude Code: `claude mcp add`, or add to `.mcp.json` / your cl
 ```
 
 - `HITMAP_API` — `https://api.hitmap.io` (prod) or `https://api.hitmap.dmdrll.com` (staging).
+- `TESLAMATE_DB_URL` — optional; a self-hosted [TeslaMate](https://github.com/teslamate-org/teslamate)
+  Postgres URL reachable from this machine (e.g. over Tailscale). Powers `get_car_state` and the live
+  defaults of `plan_charging_stops`. Standard `PG*` env vars work too if this is unset.
+- `NREL_API_KEY` — optional; improves US charger coverage. Defaults to a rate-limited `DEMO_KEY`.
+- `OCM_API_KEY` — optional; richer charger data via Open Charge Map.
 
 ## Tools
 
@@ -64,15 +72,29 @@ state with a 409-stale retry. Places sync to the Hitmap backend; the iOS app pic
 next sync. `plan_route` builds an optimized driving route through your places (distance / drive
 time / ETA via OSRM).
 
+**Car & location:**
+- `get_car_state()` — your car's live **battery %**, **rated / estimated range (km)**, whether it's
+  **charging**, and its current **GPS location** + odometer, read directly from a self-hosted
+  **TeslaMate** Postgres (`TESLAMATE_DB_URL`). This is the same data source the app's Tesla positions
+  feed comes from; if TeslaMate isn't configured, the app can still read live state via the Tesla
+  Fleet API. This is the natural starting point/charge for route + charging-stop planning.
+- `get_user_location()` — your latest known location: your live phone point (Hitmap `/v1/live`) or,
+  as a fallback, the car's GPS.
+
 **Charging (public data, no token needed):**
-- `find_chargers(lat, lon, radiusKm?, dcOnly?, minPowerKw?, operator?, maxResults?)` — EV charging
-  stations near a point across **every** network (Tesla, Rivian, CCS/NACS…). Keyless via
-  OpenStreetMap/Overpass. Set **`OCM_API_KEY`** (free key from
-  [openchargemap.org](https://openchargemap.org/site/develop/api)) to use Open Charge Map instead
-  for richer operator/power/cost/status data.
+- `find_chargers(lat, lon, radiusKm?, dcOnly?, minPowerKw?, operator?, includeNrel?, maxResults?)` —
+  EV charging stations near a point across **many networks** (Tesla, Electrify America, EVgo,
+  ChargePoint, Rivian, CCS/NACS…). Merges keyless OpenStreetMap/Overpass (or **Open Charge Map** with
+  `OCM_API_KEY`) with **NREL AFDC** for US coverage (`NREL_API_KEY`). Returns operator/network,
+  connector types, power (kW) and coords.
 - `find_superchargers(lat, lon, radiusKm?, openOnly?, magicDockOnly?, maxResults?)` — Tesla
   Superchargers worldwide via [supercharge.info](https://supercharge.info): stall count, power,
   build status, and whether the site is open to non-Tesla EVs (Magic Dock / NACS).
+- `plan_charging_stops(toLat, toLon, fromLat?, fromLon?, socPercent?, ratedRangeKm?, reservePercent?,
+  chargeToPercent?, minPowerKw?, detourKm?)` — the trip-planning brain: routes to a destination
+  (OSRM) and inserts **multi-network DC-fast charging stops** wherever range would drop below the
+  reserve, returning the ordered stops (network, power, projected arrival SOC). `from`, `socPercent`
+  and `ratedRangeKm` default to the car's **live TeslaMate state** when not given.
 
 ## Build the bundle (maintainers)
 

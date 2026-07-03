@@ -2,9 +2,9 @@
   "manifest_version": "0.2",
   "name": "hitmap",
   "display_name": "Hitmap",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Read your Hitmap trips, plans, flights, tracks and places, find EV chargers — and plan via your AI.",
-  "long_description": "Exposes your signed-in Hitmap data to Claude and lets it help plan trips: read trips/plans/flights/tracks/places, add/remove/change places to visit, and find EV charging stations & Tesla Superchargers near any point. Uses a narrowed, revocable MCP token (it cannot send Tesla commands, manage friends, read your live location, or touch OAuth connections). Charger search uses public data and needs no token.",
+  "long_description": "Exposes your signed-in Hitmap data to Claude and lets it help plan trips: read trips/plans/flights/tracks/places, add/remove/change places to visit, read your car's live battery/range/location (via a self-hosted TeslaMate), find EV charging stations across many networks (Tesla, Electrify America, EVgo, ChargePoint…), and plan DC-fast charging stops along a drive. Uses a narrowed, revocable MCP token (it cannot send Tesla commands, manage friends, or touch OAuth connections). Charger search uses public data and needs no token.",
   "author": { "name": "Hitmap", "url": "https://hitmap.io" },
   "homepage": "https://hitmap.io",
   "documentation": "https://hitmap.io/mcp",
@@ -17,7 +17,9 @@
       "env": {
         "HITMAP_TOKEN": "${user_config.token}",
         "HITMAP_API": "${user_config.api}",
-        "OCM_API_KEY": "${user_config.ocm_api_key}"
+        "OCM_API_KEY": "${user_config.ocm_api_key}",
+        "NREL_API_KEY": "${user_config.nrel_api_key}",
+        "TESLAMATE_DB_URL": "${user_config.teslamate_db_url}"
       }
     }
   },
@@ -30,8 +32,11 @@
     { "name": "list_days", "description": "Days with a recorded track." },
     { "name": "get_day_track", "description": "Processed track + name for one day." },
     { "name": "plan_route", "description": "Optimized driving route through places + distance/ETA." },
-    { "name": "find_chargers", "description": "EV charging stations near a coordinate (all networks)." },
+    { "name": "get_car_state", "description": "Live car battery %, rated range, charging state and GPS (via TeslaMate)." },
+    { "name": "get_user_location", "description": "The user's latest known location (live phone point, or car GPS)." },
+    { "name": "find_chargers", "description": "EV charging stations near a coordinate across many networks (OSM/OCM + NREL)." },
     { "name": "find_superchargers", "description": "Tesla Superchargers near a coordinate (stalls, power, Magic Dock)." },
+    { "name": "plan_charging_stops", "description": "Plan DC-fast charging stops along a drive to a destination." },
     { "name": "add_place", "description": "Add a place to visit." },
     { "name": "remove_place", "description": "Remove a place to visit." },
     { "name": "update_place", "description": "Change a place to visit." }
@@ -55,6 +60,20 @@
       "type": "string",
       "title": "Open Charge Map API key (optional)",
       "description": "Optional. Without it, find_chargers uses keyless OpenStreetMap data. Add a free key from openchargemap.org for richer operator/power/cost/status.",
+      "sensitive": true,
+      "required": false
+    },
+    "nrel_api_key": {
+      "type": "string",
+      "title": "NREL AFDC API key (optional)",
+      "description": "Optional. Improves US charger coverage (Electrify America, EVgo, ChargePoint, Tesla). Defaults to a rate-limited DEMO_KEY; get a free key at developer.nrel.gov/signup.",
+      "sensitive": true,
+      "required": false
+    },
+    "teslamate_db_url": {
+      "type": "string",
+      "title": "TeslaMate Postgres URL (optional)",
+      "description": "Optional. Powers get_car_state / charging-stop defaults from your live car. A self-hosted TeslaMate Postgres URL reachable from this machine (e.g. over Tailscale): postgres://user:pass@host:5432/teslamate",
       "sensitive": true,
       "required": false
     }
